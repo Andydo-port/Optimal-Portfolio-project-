@@ -1,0 +1,126 @@
+{\rtf1\ansi\ansicpg1252\cocoartf2867
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\paperw11900\paperh16840\margl1440\margr1440\vieww11520\viewh8400\viewkind0
+\pard\tx720\tx1440\tx2160\tx2880\tx3600\tx4320\tx5040\tx5760\tx6480\tx7200\tx7920\tx8640\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 import streamlit as st\
+import pandas as pd\
+import numpy as np\
+from scipy.optimize import minimize\
+\
+# --- 1. CONFIG ---\
+st.set_page_config(page_title="Andy's Portfolio | MPT", layout="wide")\
+st.title("\uc0\u9878 \u65039  Andy's Portfolio: Applying Modern Portfolio Theory")\
+st.markdown("**MSc Investment** ")\
+\
+# --- 2. SIDEBAR (UTILITY + LIQUIDITY) ---\
+with st.sidebar:\
+    st.header("\uc0\u9881 \u65039  Market Parameters")\
+    annual_factor = 52 # Weekly\
+    rf_annual = st.number_input("Annual Risk-Free (%)", value=4.0, step=0.1) / 100\
+\
+    st.markdown("---")\
+    st.header("\uc0\u55358 \u56800  Investor Profile (A)")\
+    risk_mapping = \{"Aggressive": 1.5, "Growth": 2.5, "Moderate": 3.5, "Conservative": 5.0\}\
+    if 'A_val' not in st.session_state: st.session_state['A_val'] = 2.5\
+    \
+    def sync_A(): st.session_state['A_val'] = risk_mapping[st.session_state['s_key']]\
+    \
+    st.select_slider("Presets:", options=list(risk_mapping.keys()), key='s_key', on_change=sync_A)\
+    risk_aversion = st.number_input("Risk Aversion Coefficient (A)", min_value=0.1, step=0.1, key='A_val')\
+\
+    st.markdown("---")\
+    st.header("\uc0\u55357 \u56496  Liquidity Constraints")\
+    min_cash_pct = st.number_input("Min Cash (%)", 0.0, 100.0, 5.0) / 100\
+    max_cash_pct = st.number_input("Max Cash (%)", 0.0, 100.0, 30.0) / 100\
+    \
+    if min_cash_pct > max_cash_pct:\
+        st.error("\uc0\u9888 \u65039  Check: Min Cash > Max Cash!")\
+\
+# --- 3. DATA LOADING ---\
+uploaded_file = st.file_uploader("\uc0\u55357 \u56514  Price Data", type=["xlsx", "csv"])\
+\
+if uploaded_file:\
+    try:\
+        df = pd.read_excel(uploaded_file) if uploaded_file.name.endswith('xlsx') else pd.read_csv(uploaded_file)\
+        date_col = next((c for c in df.columns if any(k in c.lower() for k in ["date", "time", "ng\'e0y"])), df.columns[0])\
+        # Gi\uc0\u7919  \u273 \u7911  503 m\'e3, l\u7845 p \u273 \u7847 y d\u7919  li\u7879 u \u273 \u7875  kh\u7899 p ma tr\u7853 n Excel\
+        prices = df.set_index(date_col).select_dtypes(include=[np.number]).ffill().bfill()\
+        all_tickers = prices.columns.tolist()\
+        st.success(f"\uc0\u9989  Price data loaded: \{len(all_tickers)\} assets.")\
+\
+        # --- STEP 1: BULK SELECTION & CONSTRAINTS ---\
+        st.subheader("\uc0\u55357 \u57056 \u65039  Step 1: Selection & Bulk Constraints")\
+        c_b1, c_b2 = st.columns([1, 2])\
+        bulk_val = c_b1.number_input("Bulk Min Weight (%)", 0.0, 10.0, 2.0, step=0.5)\
+        if c_b2.button("Apply Bulk Min Weight to Selection"): st.session_state['cur_min'] = bulk_val\
+        \
+        if 'cur_min' not in st.session_state: st.session_state['cur_min'] = 2.0\
+\
+        config_df = pd.DataFrame(\{\
+            "Select": [t in all_tickers[:30] for t in all_tickers],\
+            "Ticker": all_tickers,\
+            "Min %": [st.session_state['cur_min']] * len(all_tickers),\
+            "Max %": [100.0] * len(all_tickers)\
+        \})\
+        edited_df = st.data_editor(config_df, hide_index=True, use_container_width=True)\
+        selected = edited_df[edited_df["Select"]]\
+\
+        if st.button("\uc0\u55357 \u56960  EXECUTE OPTIMIZATION", type="primary"):\
+            sel_tickers = selected["Ticker"].tolist()\
+            returns = prices[sel_tickers].pct_change().dropna()\
+            mu = returns.mean().values * annual_factor\
+            cov = returns.cov().values * annual_factor\
+            \
+            # --- T\uc0\u7888 I \u431 U R\u7892  RISKY (MAX SHARPE) ---\
+            def neg_sharpe(w):\
+                r = np.dot(w, mu)\
+                v = np.sqrt(np.dot(w.T, np.dot(cov, w)))\
+                return -(r - rf_annual) / (v + 1e-9)\
+\
+            cons = (\{'type': 'eq', 'fun': lambda x: np.sum(x) - 1.0\})\
+            bounds = [(r['Min %']/100, r['Max %']/100) for _, r in selected.iterrows()]\
+            \
+            res = minimize(neg_sharpe, [1.0/len(mu)]*len(mu), method='SLSQP', bounds=bounds, constraints=cons)\
+            \
+            if res.success:\
+                w_basket = res.x / np.sum(res.x)\
+                ret_basket = np.dot(w_basket, mu)\
+                vol_basket = np.sqrt(np.dot(w_basket.T, np.dot(cov, w_basket)))\
+                \
+                # --- STEP 2: COMPLETE PORTFOLIO LOGIC (Hiding y* from UI) ---\
+                y_star = (ret_basket - rf_annual) / (risk_aversion * (vol_basket**2))\
+                \
+                # \'c9p y_star v\'e0o Liquidity Range\
+                final_y = np.clip(y_star, 1.0 - max_cash_pct, 1.0 - min_cash_pct)\
+                final_cash = 1.0 - final_y\
+\
+                f_ret = (final_y * ret_basket) + (final_cash * rf_annual)\
+                f_vol = final_y * vol_basket\
+\
+                st.divider()\
+                st.header("\uc0\u55356 \u57263  MPT Results Dashboard")\
+                m1, m2, m3 = st.columns(3)\
+                m1.metric("Portfolio Return", f"\{f_ret:.2%\}")\
+                m2.metric("Portfolio Risk (Vol)", f"\{f_vol:.2%\}")\
+                # Gi\uc0\u7919  Weekly Sharpe \u273 \u7875  \u273 \u7889 i so\'e1t 0.15 trong Excel\
+                m3.metric("Weekly Sharpe (Excel Check)", f"\{((ret_basket/52 - rf_annual/52)/(vol_basket/np.sqrt(52))):.4f\}")\
+\
+                # --- CHARTS ---\
+                cl, cr = st.columns(2)\
+                with cl:\
+                    st.subheader("\uc0\u55357 \u56550  Risky Basket Weight (100%)")\
+                    risky_res = pd.DataFrame(\{"Asset": sel_tickers, "Weight": w_basket\}).set_index("Asset")\
+                    st.bar_chart(risky_res)\
+                with cr:\
+                    st.subheader("\uc0\u55356 \u57281  Strategic Asset Allocation")\
+                    alloc_df = pd.DataFrame(\{"Comp": ["Risky Portfolio", "Cash"], "Allocation": [final_y, final_cash]\}).set_index("Comp")\
+                    st.bar_chart(alloc_df)\
+\
+                st.subheader("\uc0\u55357 \u56523  Final Weight Breakdown")\
+                st.dataframe(risky_res.style.format("\{:.2%\}"), use_container_width=True)\
+            else: st.error("Optimization failed! Check constraints.")\
+    except Exception as e: st.error(f"Error: \{e\}")\
+else: st.info("Please upload Price Data to begin.")}
